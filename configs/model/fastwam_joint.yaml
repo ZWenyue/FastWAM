@@ -6,6 +6,11 @@ load_text_encoder: false
 proprio_dim: ${data.train.processor.proprio_output_dim}
 redirect_common_files: true
 mot_checkpoint_mixed_attn: true
+# C2: cross-expert (action->video) joint attention cadence. k=1 => every action
+# layer joint-attends video (dense, reproduces original MoT). k>1 => sparse.
+# For heterogeneous depth, set action_dit_config.num_layers < video and
+# regenerate the action backbone .pt (scripts/preprocess_action_dit_backbone.py).
+joint_attn_every_k: 1
 action_dit_pretrained_path: checkpoints/ActionDiT_linear_interp_Wan22_alphascale_1024hdim.pt
 skip_dit_load_from_pretrain: false
 

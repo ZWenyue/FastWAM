@@ -1,3 +1,5 @@
+import os
+import time
 from typing import Any, Optional, Sequence, Union
 
 import torch
@@ -13,6 +15,48 @@ from .mot import MoT
 from .schedulers.scheduler_continuous import WanContinuousFlowMatchScheduler
 
 logger = get_logger(__name__)
+
+# 设 FASTWAM_PROFILE=1 时，infer_action 会按阶段做 CUDA 同步计时并打印耗时拆分。
+_PROFILE_INFER = os.environ.get("FASTWAM_PROFILE", "0") not in ("0", "", "false", "False")
+
+# 设 FASTWAM_COMPILE_ACTION=1 时，用 torch.compile(reduce-overhead) 编译动作去噪单步，
+# 借 CUDA graph 消除 eager 模式下每步上千次 kernel launch 的 CPU 开销（不改数值结果）。
+# 首次调用会触发编译（数十秒），建议保持 warmup 开启。
+_COMPILE_ACTION = os.environ.get("FASTWAM_COMPILE_ACTION", "0") not in ("0", "", "false", "False")
+
+
+class _PhaseTimer:
+    """带 CUDA 同步的分阶段计时；未启用时所有调用都是空操作。"""
+
+    def __init__(self, enabled: bool, device: torch.device):
+        self.enabled = bool(enabled)
+        self.device = device
+        self.marks: list[tuple[str, float]] = []
+
+    def _sync(self) -> None:
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        self._sync()
+        self.marks.append(("__start__", time.perf_counter()))
+
+    def mark(self, label: str) -> None:
+        if not self.enabled:
+            return
+        self._sync()
+        self.marks.append((label, time.perf_counter()))
+
+    def report(self, prefix: str = "[fastwam_profile]") -> None:
+        if not self.enabled or len(self.marks) < 2:
+            return
+        parts = []
+        for (_, t_prev), (label, t_cur) in zip(self.marks[:-1], self.marks[1:]):
+            parts.append(f"{label}={ (t_cur - t_prev) * 1000.0:.1f}ms")
+        total = (self.marks[-1][1] - self.marks[0][1]) * 1000.0
+        logger.info("%s %s | total=%.1fms", prefix, " ".join(parts), total)
 
 
 class FastWAM(torch.nn.Module):
@@ -103,6 +147,7 @@ class FastWAM(torch.nn.Module):
         action_dit_pretrained_path: str | None = None,
         skip_dit_load_from_pretrain: bool = False,
         mot_checkpoint_mixed_attn: bool = True,
+        joint_attn_every_k: int = 1,
         video_train_shift: float = 5.0,
         video_infer_shift: float = 5.0,
         video_num_train_timesteps: int = 1000,
@@ -137,16 +182,18 @@ class FastWAM(torch.nn.Module):
             device=device,
             torch_dtype=torch_dtype,
         )
+        # Heterogeneous experts: head dims MUST match (shared flash_attention over
+        # concatenated seq); depth (num_layers) is allowed to differ and is
+        # handled by the MoT interaction schedule.
         if int(action_expert.num_heads) != int(video_expert.num_heads):
             raise ValueError("ActionDiT `num_heads` must match video expert for MoT mixed attention.")
         if int(action_expert.attn_head_dim) != int(video_expert.attn_head_dim):
             raise ValueError("ActionDiT `attn_head_dim` must match video expert for MoT mixed attention.")
-        if int(len(action_expert.blocks)) != int(len(video_expert.blocks)):
-            raise ValueError("ActionDiT `num_layers` must match video expert.")
 
         mot = MoT(
             mixtures={"video": video_expert, "action": action_expert},
             mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
+            joint_attn_every_k=joint_attn_every_k,
         )
 
         model = cls(
@@ -902,6 +949,21 @@ class FastWAM(torch.nn.Module):
             "action": action_out,
         }
 
+    def _get_action_step_fn(self):
+        """返回动作去噪单步函数；启用 FASTWAM_COMPILE_ACTION 时惰性编译并缓存。"""
+        if not _COMPILE_ACTION:
+            return self._predict_action_noise_with_cache
+        fn = getattr(self, "_compiled_action_step", None)
+        if fn is None:
+            print("[fastwam] compiling action step with torch.compile(reduce-overhead) ...", flush=True)
+            fn = torch.compile(
+                self._predict_action_noise_with_cache,
+                mode="reduce-overhead",
+                fullgraph=False,
+            )
+            self._compiled_action_step = fn
+        return fn
+
     @torch.no_grad()
     def infer_action(
         self,
@@ -957,9 +1019,12 @@ class FastWAM(torch.nn.Module):
             dtype=torch.float32,
         ).to(device=self.device, dtype=self.torch_dtype)
 
+        _timer = _PhaseTimer(_PROFILE_INFER, self.device)
+        _timer.start()
         input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
         first_frame_latents = self._encode_input_image_latents_tensor(input_image=input_image, tiled=tiled)
         fuse_flag = bool(getattr(self.video_expert, "fuse_vae_embedding_in_latents", False))
+        _timer.mark("vae_encode")
 
         use_prompt = prompt is not None
         use_context = context is not None or context_mask is not None
@@ -989,6 +1054,7 @@ class FastWAM(torch.nn.Module):
                 context_mask=context_mask,
                 proprio=proprio,
             )
+        _timer.mark("ctx_prep")
 
         timestep_video = torch.zeros(
             (first_frame_latents.shape[0],),
@@ -1020,6 +1086,7 @@ class FastWAM(torch.nn.Module):
             },
             video_attention_mask=attention_mask[:video_seq_len, :video_seq_len],
         )
+        _timer.mark("video_prefill")
 
         infer_timesteps_action, infer_deltas_action = self.infer_action_scheduler.build_inference_schedule(
             num_inference_steps=num_inference_steps,
@@ -1027,10 +1094,11 @@ class FastWAM(torch.nn.Module):
             dtype=latents_action.dtype,
             shift_override=sigma_shift,
         )
+        action_step_fn = self._get_action_step_fn()
         for step_t_action, step_delta_action in zip(infer_timesteps_action, infer_deltas_action):
             timestep_action = step_t_action.unsqueeze(0).to(dtype=latents_action.dtype, device=self.device)
 
-            pred_action_posi = self._predict_action_noise_with_cache(
+            pred_action_posi = action_step_fn(
                 latents_action=latents_action,
                 timestep_action=timestep_action,
                 context=context,
@@ -1042,6 +1110,8 @@ class FastWAM(torch.nn.Module):
             pred_action = pred_action_posi
 
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)
+        _timer.mark(f"action_loop(x{num_inference_steps})")
+        _timer.report()
 
         return {
             "action": latents_action[0].detach().to(device="cpu", dtype=torch.float32),

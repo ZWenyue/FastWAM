@@ -4,7 +4,10 @@ outputs/
 checkpoints
 data/*
 apex/
-assets/
+assets/*
+!assets/teaser.png
+!assets/model_arch.png
+!assets/aha-wam-title.svg
 runs
 runs/
 evaluate_results/
@@ -242,3 +245,9 @@ manifest.json
 wandb/
 onelogger.err
 onelogger.log
+
+# checkpoints
+checkpoints/
+user_checkpoints/
+
+results/

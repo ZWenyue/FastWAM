@@ -16,7 +16,29 @@ class MoT(nn.Module):
         self,
         mixtures: Dict[str, nn.Module],
         mot_checkpoint_mixed_attn: bool = True,
+        joint_attn_every_k: int = 1,
+        interaction_schedule: Optional[list[Optional[int]]] = None,
     ):
+        """Mixture-of-Transformers over a `video` expert and an `action` expert.
+
+        The two experts are heterogeneous-friendly: they may differ in depth
+        (`len(blocks)`) and hidden width, but MUST share `num_heads` and
+        `attn_head_dim` because cross-expert joint attention concatenates Q/K/V
+        along the sequence dim and runs a single `flash_attention` call.
+
+        Cross-expert coupling is one-directional (action attends video; video
+        never attends action). It is governed by an *interaction schedule*: for
+        each action layer, either an int (the video layer whose cached K/V it
+        joint-attends) or `None` (that action layer runs action-only self-attn).
+
+        Args:
+            joint_attn_every_k: Build a schedule where action layer `ai` is a
+                joint layer iff `ai % joint_attn_every_k == 0` (k=1 => every
+                layer, reproducing dense joint attention). Ignored when
+                `interaction_schedule` is provided.
+            interaction_schedule: Explicit per-action-layer schedule overriding
+                `joint_attn_every_k`. Length must equal the action expert depth.
+        """
         super().__init__()
         if not mixtures:
             raise ValueError("`mixtures` cannot be empty.")
@@ -25,35 +47,97 @@ class MoT(nn.Module):
 
         self.mixtures = nn.ModuleDict(mixtures)
         self.expert_order = list(self.mixtures.keys())
+        if set(self.expert_order) != {"video", "action"}:
+            raise NotImplementedError(
+                "MoT interaction schedule currently supports exactly the "
+                f"{{'video','action'}} experts; got {self.expert_order}."
+            )
         self.mot_checkpoint_mixed_attn = mot_checkpoint_mixed_attn
         if mot_checkpoint_mixed_attn:
             logger.info("Using gradient checkpointing for mixture attention. This will save memory but use more computation.")
 
-        first_expert = self.mixtures[self.expert_order[0]]
-        self.num_layers = len(first_expert.blocks)
-        self.num_heads = first_expert.num_heads
-        self.attn_head_dim = first_expert.attn_head_dim
+        video_expert = self.mixtures["video"]
+        action_expert = self.mixtures["action"]
+        self.num_heads = video_expert.num_heads
+        self.attn_head_dim = video_expert.attn_head_dim
+        self.num_video_layers = len(video_expert.blocks)
+        self.num_action_layers = len(action_expert.blocks)
+        # Kept for backward compatibility (video is the backbone tower).
+        self.num_layers = self.num_video_layers
 
-        for name in self.expert_order[1:]:
-            expert = self.mixtures[name]
-            if len(expert.blocks) != self.num_layers:
+        # head dims MUST match (shared flash_attention over concatenated seq);
+        # depth is now allowed to differ (heterogeneous experts).
+        if action_expert.num_heads != self.num_heads:
+            raise ValueError(
+                f"Experts must share num_heads; got video={self.num_heads} action={action_expert.num_heads}"
+            )
+        if action_expert.attn_head_dim != self.attn_head_dim:
+            raise ValueError(
+                "Experts must share attn_head_dim; "
+                f"got video={self.attn_head_dim} action={action_expert.attn_head_dim}"
+            )
+
+        if interaction_schedule is not None:
+            if len(interaction_schedule) != self.num_action_layers:
                 raise ValueError(
-                    f"All experts must have same number of layers; got {self.num_layers} and {len(expert.blocks)}"
+                    f"`interaction_schedule` length {len(interaction_schedule)} != "
+                    f"action depth {self.num_action_layers}."
                 )
-            if expert.num_heads != self.num_heads:
-                raise ValueError(
-                    f"All experts must have same num_heads; got {self.num_heads} and {expert.num_heads}"
-                )
-            if expert.attn_head_dim != self.attn_head_dim:
-                raise ValueError(
-                    "All experts must have same attn_head_dim; "
-                    f"got {self.attn_head_dim} and {expert.attn_head_dim}"
-                )
-        
-        logger.info(f"Initialized MoT with experts: {self.expert_order}, num_layers={self.num_layers}")
+            for vi in interaction_schedule:
+                if vi is not None and not (0 <= vi < self.num_video_layers):
+                    raise ValueError(
+                        f"interaction_schedule video layer {vi} out of range "
+                        f"[0,{self.num_video_layers})."
+                    )
+            self.joint_attn_every_k = None
+            self.interaction_schedule = list(interaction_schedule)
+        else:
+            self.joint_attn_every_k = int(joint_attn_every_k)
+            self.interaction_schedule = self.build_interaction_schedule(
+                self.num_video_layers, self.num_action_layers, self.joint_attn_every_k
+            )
+
+        logger.info(
+            f"Initialized MoT: video_layers={self.num_video_layers}, "
+            f"action_layers={self.num_action_layers}, "
+            f"joint_layers={sum(v is not None for v in self.interaction_schedule)}/"
+            f"{self.num_action_layers}, schedule={self.interaction_schedule}"
+        )
         for name in self.expert_order:
             expert = self.mixtures[name]
             logger.info(f"  Expert '{name}': num_params={sum(p.numel() for p in expert.parameters()) / 1e9:.2f} B")
+
+    @staticmethod
+    def build_interaction_schedule(
+        num_video_layers: int,
+        num_action_layers: int,
+        joint_attn_every_k: int,
+    ) -> list[Optional[int]]:
+        """Map each action layer to a video layer to joint-attend (or None=solo).
+
+        Action layer `ai` is a joint layer iff `ai % joint_attn_every_k == 0`
+        (so `ai=0` is always joint => action always sees video at least once).
+        A joint action layer attends the video layer at the proportionally
+        matching depth; when depths are equal it is simply `ai`.
+        """
+        if joint_attn_every_k < 1:
+            raise ValueError(f"joint_attn_every_k must be >= 1, got {joint_attn_every_k}")
+        if num_video_layers < 1 or num_action_layers < 1:
+            raise ValueError("expert depths must be >= 1")
+
+        schedule: list[Optional[int]] = []
+        for ai in range(num_action_layers):
+            if ai % joint_attn_every_k != 0:
+                schedule.append(None)
+                continue
+            if num_action_layers == num_video_layers:
+                vi = ai
+            elif num_action_layers == 1:
+                vi = num_video_layers - 1
+            else:
+                vi = round(ai * (num_video_layers - 1) / (num_action_layers - 1))
+            schedule.append(int(min(num_video_layers - 1, max(0, vi))))
+        return schedule
 
     @staticmethod
     def _split_modulation(block, t_mod: torch.Tensor):
@@ -254,6 +338,159 @@ class MoT(nn.Module):
             gate_mlp,
         )
 
+    def _run_video_stack(
+        self,
+        video_tokens: torch.Tensor,
+        video_freqs: torch.Tensor,
+        video_t_mod: torch.Tensor,
+        video_context_payload: Optional[dict],
+        video_attention_mask: torch.Tensor,
+        cache_layers: Optional[set[int]] = None,
+    ) -> tuple[torch.Tensor, dict[int, dict[str, torch.Tensor]]]:
+        """Run the video expert through all its layers (video-only self-attn).
+
+        The video tower never attends the action tower, so this is a standalone
+        forward. Shared by `forward` (training) and `prefill_video_cache`
+        (inference).
+
+        Args:
+            cache_layers: Video layer indices whose K/V to keep. `None` caches
+                every layer (used by `prefill_video_cache`); a subset (the
+                schedule's referenced video layers) is used by training `forward`
+                to avoid retaining unused activations.
+
+        Returns:
+            (final_video_tokens, cache) where `cache` maps video layer index ->
+            {"k","v"} for the requested layers.
+        """
+        expert = self.mixtures["video"]
+        x = video_tokens
+        cache: dict[int, dict[str, torch.Tensor]] = {}
+        for layer_idx in range(self.num_video_layers):
+            block = expert.blocks[layer_idx]
+            (
+                q,
+                k,
+                v,
+                residual_x,
+                gate_msa,
+                shift_mlp,
+                scale_mlp,
+                gate_mlp,
+                use_gradient_checkpointing,
+            ) = self._build_expert_attention_io(
+                expert=expert,
+                block=block,
+                x=x,
+                freqs=video_freqs,
+                t_mod=video_t_mod,
+            )
+            mixed = self._mixed_attention(
+                q_cat=q,
+                k_cat=k,
+                v_cat=v,
+                attention_mask=video_attention_mask,
+            )
+            x = self._apply_post_with_optional_checkpoint(
+                block=block,
+                residual_x=residual_x,
+                gate_msa=gate_msa,
+                shift_mlp=shift_mlp,
+                scale_mlp=scale_mlp,
+                gate_mlp=gate_mlp,
+                use_gradient_checkpointing=use_gradient_checkpointing,
+                mixed_slice=mixed,
+                context_payload=video_context_payload,
+            )
+            if cache_layers is None or layer_idx in cache_layers:
+                cache[layer_idx] = {"k": k, "v": v}
+        return x, cache
+
+    def _run_action_stack(
+        self,
+        action_tokens: torch.Tensor,
+        action_freqs: torch.Tensor,
+        action_t_mod: torch.Tensor,
+        action_context_payload: Optional[dict],
+        video_kv_cache,
+        action_self_mask: torch.Tensor,
+        action_joint_mask: torch.Tensor,
+        video_seq_len: int,
+    ) -> torch.Tensor:
+        """Run the action expert, joint-attending video K/V per interaction schedule.
+
+        Each action layer either does action-only self-attention (schedule entry
+        `None`) or joint-attends the cached K/V of its mapped video layer. Shared
+        by `forward` (training) and `forward_action_with_video_cache` (inference).
+
+        Args:
+            video_kv_cache: Indexable by video layer id (list or dict) -> {"k","v"}.
+            action_self_mask: `[Sa, Sa]` action->action mask (solo layers).
+            action_joint_mask: `[Sa, Sv+Sa]` action->[video,action] mask (joint layers).
+            video_seq_len: `Sv`, for validating cached K/V length.
+        """
+        expert = self.mixtures["action"]
+        x = action_tokens
+        for ai in range(self.num_action_layers):
+            block = expert.blocks[ai]
+            (
+                q_action,
+                k_action,
+                v_action,
+                residual_x,
+                gate_msa,
+                shift_mlp,
+                scale_mlp,
+                gate_mlp,
+                use_gradient_checkpointing,
+            ) = self._build_expert_attention_io(
+                expert=expert,
+                block=block,
+                x=x,
+                freqs=action_freqs,
+                t_mod=action_t_mod,
+            )
+            video_layer = self.interaction_schedule[ai]
+            if video_layer is None:
+                # Solo layer: action attends only itself.
+                mixed = self._mixed_attention(
+                    q_cat=q_action,
+                    k_cat=k_action,
+                    v_cat=v_action,
+                    attention_mask=action_self_mask,
+                )
+            else:
+                layer_cache = video_kv_cache[video_layer]
+                if "k" not in layer_cache or "v" not in layer_cache:
+                    raise ValueError(f"`video_kv_cache[{video_layer}]` must contain `k` and `v`.")
+                k_video = layer_cache["k"]
+                v_video = layer_cache["v"]
+                if k_video.shape[1] != video_seq_len or v_video.shape[1] != video_seq_len:
+                    raise ValueError(
+                        f"`video_kv_cache[{video_layer}]` seq len mismatch, expected {video_seq_len}."
+                    )
+                # Joint layer: action queries attend cached video K/V then action K/V.
+                k_cat = torch.cat([k_video, k_action], dim=1)
+                v_cat = torch.cat([v_video, v_action], dim=1)
+                mixed = self._mixed_attention(
+                    q_cat=q_action,
+                    k_cat=k_cat,
+                    v_cat=v_cat,
+                    attention_mask=action_joint_mask,
+                )
+            x = self._apply_post_with_optional_checkpoint(
+                block=block,
+                residual_x=residual_x,
+                gate_msa=gate_msa,
+                shift_mlp=shift_mlp,
+                scale_mlp=scale_mlp,
+                gate_mlp=gate_mlp,
+                use_gradient_checkpointing=use_gradient_checkpointing,
+                mixed_slice=mixed,
+                context_payload=action_context_payload,
+            )
+        return x
+
     def prefill_video_cache(
         self,
         video_tokens: torch.Tensor,
@@ -274,7 +511,7 @@ class MoT(nn.Module):
             video_attention_mask: Video self-attention mask, shape [Sv, Sv].
 
         Returns:
-            Layer-wise cache list with length `num_layers`.
+            Layer-wise cache list with length `num_video_layers`.
             Each entry contains:
                 - `k`: video key tensor [B, Sv, H*Dh]
                 - `v`: video value tensor [B, Sv, H*Dh]
@@ -295,50 +532,16 @@ class MoT(nn.Module):
                 f"mask={video_attention_mask.shape[0]} vs tokens={video_tokens.shape[1]}"
             )
 
-        expert = self.mixtures["video"]
-        x = video_tokens
-        kv_cache: list[dict[str, torch.Tensor]] = []
-        for layer_idx in range(self.num_layers):
-            block = expert.blocks[layer_idx]
-            # Build video Q/K/V from current layer input tokens.
-            (
-                q,
-                k,
-                v,
-                residual_x,
-                gate_msa,
-                shift_mlp,
-                scale_mlp,
-                gate_mlp,
-                use_gradient_checkpointing,
-            ) = self._build_expert_attention_io(
-                expert=expert,
-                block=block,
-                x=x,
-                freqs=video_freqs,
-                t_mod=video_t_mod,
-            )
-            # Video prefill uses only video self-attention mask.
-            mixed = self._mixed_attention(
-                q_cat=q,
-                k_cat=k,
-                v_cat=v,
-                attention_mask=video_attention_mask,
-            )
-            # Update video tokens for the next layer and persist current layer K/V.
-            x = self._apply_post_with_optional_checkpoint(
-                block=block,
-                residual_x=residual_x,
-                gate_msa=gate_msa,
-                shift_mlp=shift_mlp,
-                scale_mlp=scale_mlp,
-                gate_mlp=gate_mlp,
-                use_gradient_checkpointing=use_gradient_checkpointing,
-                mixed_slice=mixed,
-                context_payload=video_context_payload,
-            )
-            kv_cache.append({"k": k, "v": v})
-        return kv_cache
+        _, cache = self._run_video_stack(
+            video_tokens=video_tokens,
+            video_freqs=video_freqs,
+            video_t_mod=video_t_mod,
+            video_context_payload=video_context_payload,
+            video_attention_mask=video_attention_mask,
+            cache_layers=None,
+        )
+        # Return a dense per-layer list (video layers 0..num_video_layers-1).
+        return [cache[layer_idx] for layer_idx in range(self.num_video_layers)]
 
     def forward_action_with_video_cache(
         self,
@@ -368,9 +571,9 @@ class MoT(nn.Module):
         """
         if "action" not in self.mixtures:
             raise ValueError("MoT requires `action` expert for `forward_action_with_video_cache`.")
-        if len(video_kv_cache) != self.num_layers:
+        if len(video_kv_cache) != self.num_video_layers:
             raise ValueError(
-                f"`video_kv_cache` must contain {self.num_layers} layers, got {len(video_kv_cache)}."
+                f"`video_kv_cache` must contain {self.num_video_layers} video layers, got {len(video_kv_cache)}."
             )
         if attention_mask.ndim != 2:
             raise ValueError(f"`attention_mask` must be 2D [S,S], got shape {tuple(attention_mask.shape)}")
@@ -384,65 +587,21 @@ class MoT(nn.Module):
                 "`attention_mask` seq length mismatch: "
                 f"mask={attention_mask.shape[0]} vs expected_total={total_seq_len}"
             )
-        # Use the action query rows from the joint [video+action] mask.
-        action_attention_mask = attention_mask[video_seq_len:total_seq_len, :total_seq_len]
+        # Query rows are always the action rows; solo layers restrict keys to the
+        # action block, joint layers span [video, action].
+        action_joint_mask = attention_mask[video_seq_len:total_seq_len, :total_seq_len]
+        action_self_mask = attention_mask[video_seq_len:total_seq_len, video_seq_len:total_seq_len]
 
-        expert = self.mixtures["action"]
-        x = action_tokens
-        for layer_idx in range(self.num_layers):
-            block = expert.blocks[layer_idx]
-            # Action query/key/value are still step-dependent and must be recomputed each step.
-            (
-                q_action,
-                k_action,
-                v_action,
-                residual_x,
-                gate_msa,
-                shift_mlp,
-                scale_mlp,
-                gate_mlp,
-                use_gradient_checkpointing,
-            ) = self._build_expert_attention_io(
-                expert=expert,
-                block=block,
-                x=x,
-                freqs=action_freqs,
-                t_mod=action_t_mod,
-            )
-            layer_cache = video_kv_cache[layer_idx]
-            if "k" not in layer_cache or "v" not in layer_cache:
-                raise ValueError(
-                    f"`video_kv_cache[{layer_idx}]` must contain `k` and `v`."
-                )
-
-            k_video = layer_cache["k"]
-            v_video = layer_cache["v"]
-            if k_video.shape[1] != video_seq_len or v_video.shape[1] != video_seq_len:
-                raise ValueError(
-                    f"`video_kv_cache[{layer_idx}]` seq len mismatch, expected {video_seq_len}."
-                )
-
-            # Mixed attention: action queries attend to cached video K/V plus current action K/V.
-            k_cat = torch.cat([k_video, k_action], dim=1)
-            v_cat = torch.cat([v_video, v_action], dim=1)
-            mixed = self._mixed_attention(
-                q_cat=q_action,
-                k_cat=k_cat,
-                v_cat=v_cat,
-                attention_mask=action_attention_mask,
-            )
-            x = self._apply_post_with_optional_checkpoint(
-                block=block,
-                residual_x=residual_x,
-                gate_msa=gate_msa,
-                shift_mlp=shift_mlp,
-                scale_mlp=scale_mlp,
-                gate_mlp=gate_mlp,
-                use_gradient_checkpointing=use_gradient_checkpointing,
-                mixed_slice=mixed,
-                context_payload=action_context_payload,
-            )
-        return x
+        return self._run_action_stack(
+            action_tokens=action_tokens,
+            action_freqs=action_freqs,
+            action_t_mod=action_t_mod,
+            action_context_payload=action_context_payload,
+            video_kv_cache=video_kv_cache,
+            action_self_mask=action_self_mask,
+            action_joint_mask=action_joint_mask,
+            video_seq_len=int(video_seq_len),
+        )
 
     def forward(
         self,
@@ -452,105 +611,57 @@ class MoT(nn.Module):
         context_all: Dict[str, Optional[dict]],
         t_mod_all: Dict[str, torch.Tensor],
     ):
-        missing = [k for k in self.expert_order if k not in embeds_all]
-        if missing:
-            raise ValueError(f"Missing expert tokens for {missing}")
-        missing = [k for k in self.expert_order if k not in freqs_all]
-        if missing:
-            raise ValueError(f"Missing expert freqs for {missing}")
-        missing = [k for k in self.expert_order if k not in t_mod_all]
-        if missing:
-            raise ValueError(f"Missing expert t_mod for {missing}")
+        for required in ("video", "action"):
+            if required not in embeds_all:
+                raise ValueError(f"Missing expert tokens for '{required}'")
+            if required not in freqs_all:
+                raise ValueError(f"Missing expert freqs for '{required}'")
+            if required not in t_mod_all:
+                raise ValueError(f"Missing expert t_mod for '{required}'")
 
         if attention_mask.ndim != 2:
             raise ValueError(f"`attention_mask` must be 2D [S, S], got shape {tuple(attention_mask.shape)}")
         if attention_mask.shape[0] != attention_mask.shape[1]:
             raise ValueError(f"`attention_mask` must be square, got shape {tuple(attention_mask.shape)}")
 
-        tokens_all = {k: v for k, v in embeds_all.items()}
+        video_tokens = embeds_all["video"]
+        action_tokens = embeds_all["action"]
+        video_seq_len = int(video_tokens.shape[1])
+        action_seq_len = int(action_tokens.shape[1])
+        total_seq = video_seq_len + action_seq_len
+        if attention_mask.shape[0] != total_seq:
+            raise ValueError(
+                "Attention mask seq length mismatch: "
+                f"mask={attention_mask.shape[0]} vs tokens={total_seq}"
+            )
 
-        for layer_idx in range(self.num_layers):
-            q_chunks = []
-            k_chunks = []
-            v_chunks = []
-            cached = {}
-            seq_lens = []
+        # Slice the joint mask into the sub-masks each stack needs. Token layout
+        # is [video, action] everywhere (matches concat order in the cache path).
+        video_self_mask = attention_mask[:video_seq_len, :video_seq_len]
+        action_self_mask = attention_mask[video_seq_len:total_seq, video_seq_len:total_seq]
+        action_joint_mask = attention_mask[video_seq_len:total_seq, :total_seq]
 
-            for name in self.expert_order:
-                expert = self.mixtures[name]
-                block = expert.blocks[layer_idx]
-                x = tokens_all[name]
-                freqs = freqs_all[name]
-                t_mod = t_mod_all[name]
+        # Video tower is independent of action: run it fully, caching only the
+        # layers the interaction schedule will attend (keeps activation memory low).
+        needed_video_layers = {vi for vi in self.interaction_schedule if vi is not None}
+        video_out, video_kv_cache = self._run_video_stack(
+            video_tokens=video_tokens,
+            video_freqs=freqs_all["video"],
+            video_t_mod=t_mod_all["video"],
+            video_context_payload=context_all.get("video"),
+            video_attention_mask=video_self_mask,
+            cache_layers=needed_video_layers,
+        )
 
-                (
-                    q,
-                    k,
-                    v,
-                    residual_x,
-                    gate_msa,
-                    shift_mlp,
-                    scale_mlp,
-                    gate_mlp,
-                    use_gradient_checkpointing,
-                ) = self._build_expert_attention_io(
-                    expert=expert,
-                    block=block,
-                    x=x,
-                    freqs=freqs,
-                    t_mod=t_mod,
-                )
+        action_out = self._run_action_stack(
+            action_tokens=action_tokens,
+            action_freqs=freqs_all["action"],
+            action_t_mod=t_mod_all["action"],
+            action_context_payload=context_all.get("action"),
+            video_kv_cache=video_kv_cache,
+            action_self_mask=action_self_mask,
+            action_joint_mask=action_joint_mask,
+            video_seq_len=video_seq_len,
+        )
 
-                q_chunks.append(q)
-                k_chunks.append(k)
-                v_chunks.append(v)
-                seq_lens.append(x.shape[1])
-                cached[name] = {
-                    "block": block,
-                    "residual_x": residual_x,
-                    "gate_msa": gate_msa,
-                    "shift_mlp": shift_mlp,
-                    "scale_mlp": scale_mlp,
-                    "gate_mlp": gate_mlp,
-                    "use_gradient_checkpointing": use_gradient_checkpointing,
-                }
-
-            # 3. concat all tokens for mixed attention
-            q_cat = torch.cat(q_chunks, dim=1)
-            k_cat = torch.cat(k_chunks, dim=1)
-            v_cat = torch.cat(v_chunks, dim=1)
-
-            total_seq = q_cat.shape[1]
-            if attention_mask.shape[0] != total_seq:
-                raise ValueError(
-                    "Attention mask seq length mismatch: "
-                    f"mask={attention_mask.shape[0]} vs tokens={total_seq}"
-                )
-
-            mixed = self._mixed_attention(q_cat=q_cat, k_cat=k_cat, v_cat=v_cat, attention_mask=attention_mask)
-
-            start = 0
-            for name, seq_len in zip(self.expert_order, seq_lens):
-                # 4. split mixed attention output and apply post-attention blocks for each expert
-                end = start + seq_len
-                mixed_slice = mixed[:, start:end, :]
-                cached_expert = cached[name]
-                block = cached_expert["block"]
-                context_payload = context_all.get(name)
-
-                updated_tokens = self._apply_post_with_optional_checkpoint(
-                    block=block,
-                    residual_x=cached_expert["residual_x"],
-                    gate_msa=cached_expert["gate_msa"],
-                    shift_mlp=cached_expert["shift_mlp"],
-                    scale_mlp=cached_expert["scale_mlp"],
-                    gate_mlp=cached_expert["gate_mlp"],
-                    use_gradient_checkpointing=cached_expert["use_gradient_checkpointing"],
-                    mixed_slice=mixed_slice,
-                    context_payload=context_payload,
-                )
-
-                tokens_all[name] = updated_tokens
-                start = end
-
-        return tokens_all
+        return {"video": video_out, "action": action_out}
